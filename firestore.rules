@@ -1,0 +1,158 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function hasProfile() {
+      return signedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+    function profile() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+    function platformAdmin() {
+      return hasProfile() && profile().role == 'platformAdmin';
+    }
+    function businessAdmin(businessId) {
+      return signedIn() && (
+        platformAdmin() ||
+        (exists(/databases/$(database)/documents/businesses/$(businessId)) &&
+         request.auth.uid in get(/databases/$(database)/documents/businesses/$(businessId)).data.adminUids)
+      );
+    }
+    function businessBlacklisted(businessId) {
+      return exists(/databases/$(database)/documents/businesses/$(businessId)) &&
+        get(/databases/$(database)/documents/businesses/$(businessId)).data.get('blacklisted', false) == true;
+    }
+    // A blacklisted business keeps read-only access: its admins cannot change bookings or services.
+    function businessAdminActive(businessId) {
+      return businessAdmin(businessId) && (platformAdmin() || !businessBlacklisted(businessId));
+    }
+    // New bookings and reschedules are only accepted by active, non-blacklisted businesses.
+    function businessActive(businessId) {
+      return exists(/databases/$(database)/documents/businesses/$(businessId)) &&
+        get(/databases/$(database)/documents/businesses/$(businessId)).data.active == true &&
+        get(/databases/$(database)/documents/businesses/$(businessId)).data.get('blacklisted', false) != true;
+    }
+
+    match /users/{uid} {
+      function userChanged(k) { return k in request.resource.data.diff(resource.data).affectedKeys(); }
+      allow read: if signedIn() && (request.auth.uid == uid || platformAdmin());
+      allow create: if signedIn() && request.auth.uid == uid &&
+        request.resource.data.role == 'customer' &&
+        request.resource.data.uid == uid &&
+        request.resource.data.email == request.auth.token.email &&
+        request.resource.data.keys().hasOnly(['uid','email','displayName','role','createdAt']);
+      allow update: if signedIn() && request.auth.uid == uid &&
+        request.resource.data.role == resource.data.role &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName','phone','photoURL','preferences','updatedAt']) &&
+        (!userChanged('displayName') || (request.resource.data.displayName is string && request.resource.data.displayName.size() > 0 && request.resource.data.displayName.size() <= 80)) &&
+        (!userChanged('phone') || request.resource.data.phone == null || (request.resource.data.phone is string && request.resource.data.phone.size() <= 30)) &&
+        (!userChanged('photoURL') || request.resource.data.photoURL == null || (request.resource.data.photoURL is string && request.resource.data.photoURL.size() <= 200000)) &&
+        (!userChanged('preferences') || (request.resource.data.preferences is map && request.resource.data.preferences.keys().hasOnly(['theme','accent','scale','timeFormat','reminders','dashboard']) &&
+          (!('dashboard' in request.resource.data.preferences) || (request.resource.data.preferences.dashboard is map && request.resource.data.preferences.dashboard.keys().hasOnly(['order','hidden']) && request.resource.data.preferences.dashboard.order is list && request.resource.data.preferences.dashboard.order.size() <= 12 && request.resource.data.preferences.dashboard.hidden is list && request.resource.data.preferences.dashboard.hidden.size() <= 12))));
+      allow delete: if platformAdmin();
+    }
+
+    match /businesses/{businessId} {
+      allow read: if resource.data.active == true || businessAdmin(businessId);
+      allow create, update, delete: if platformAdmin();
+
+      match /services/{serviceId} {
+        allow read: if resource.data.active == true || businessAdmin(businessId);
+        allow create, update, delete: if businessAdminActive(businessId);
+      }
+
+      // Public booking availability only. Slot documents must never contain customer PII.
+      // appointmentId is an opaque random Firestore document ID used to bind atomic writes.
+      match /slots/{slotId} {
+        allow read: if true;
+        allow create: if signedIn() && businessActive(businessId) &&
+          request.resource.data.keys().hasOnly(['date','time','appointmentId','createdAt','durationMinutes']) &&
+          request.resource.data.keys().hasAll(['date','time','appointmentId']) &&
+          request.resource.data.date is string &&
+          request.resource.data.time is string &&
+          request.resource.data.appointmentId is string &&
+          slotId == request.resource.data.date + '_' + request.resource.data.time &&
+          getAfter(/databases/$(database)/documents/businesses/$(businessId)/appointments/$(request.resource.data.appointmentId)).data.customerUid == request.auth.uid &&
+          getAfter(/databases/$(database)/documents/businesses/$(businessId)/appointments/$(request.resource.data.appointmentId)).data.status == 'scheduled' &&
+          getAfter(/databases/$(database)/documents/businesses/$(businessId)/appointments/$(request.resource.data.appointmentId)).data.date == request.resource.data.date &&
+          getAfter(/databases/$(database)/documents/businesses/$(businessId)/appointments/$(request.resource.data.appointmentId)).data.time == request.resource.data.time &&
+          // The stored duration drives overlap checks, so it must equal the booked service's duration.
+          request.resource.data.get('durationMinutes', 30) == getAfter(/databases/$(database)/documents/businesses/$(businessId)/appointments/$(request.resource.data.appointmentId)).data.durationMinutes;
+        allow delete: if businessAdminActive(businessId) || (
+          signedIn() &&
+          exists(/databases/$(database)/documents/businesses/$(businessId)/appointments/$(resource.data.appointmentId)) &&
+          get(/databases/$(database)/documents/businesses/$(businessId)/appointments/$(resource.data.appointmentId)).data.customerUid == request.auth.uid &&
+          existsAfter(/databases/$(database)/documents/businesses/$(businessId)/appointments/$(resource.data.appointmentId)) && (
+            getAfter(/databases/$(database)/documents/businesses/$(businessId)/appointments/$(resource.data.appointmentId)).data.status == 'cancelled' ||
+            (getAfter(/databases/$(database)/documents/businesses/$(businessId)/appointments/$(resource.data.appointmentId)).data.status == 'scheduled' &&
+             getAfter(/databases/$(database)/documents/businesses/$(businessId)/appointments/$(resource.data.appointmentId)).data.date + '_' +
+               getAfter(/databases/$(database)/documents/businesses/$(businessId)/appointments/$(resource.data.appointmentId)).data.time != slotId)
+          )
+        );
+        allow update: if false;
+      }
+
+      match /appointments/{appointmentId} {
+        allow read: if signedIn() && (resource.data.customerUid == request.auth.uid || businessAdmin(businessId));
+        allow create: if signedIn() && businessActive(businessId) &&
+          request.resource.data.keys().hasOnly([
+            'businessId','businessName','serviceId','serviceName','price','durationMinutes',
+            'customerUid','customerName','customerEmail','date','time','startAt','notes',
+            'status','createdAt','reminderSentAt'
+          ]) &&
+          request.resource.data.customerUid == request.auth.uid &&
+          request.resource.data.customerEmail == request.auth.token.email &&
+          request.resource.data.status == 'scheduled' &&
+                    request.resource.data.businessId == businessId &&
+          request.resource.data.businessName == get(/databases/$(database)/documents/businesses/$(businessId)).data.name &&
+          request.resource.data.startAt is timestamp &&
+          request.resource.data.startAt > request.time &&
+          request.resource.data.date is string && request.resource.data.time is string &&
+          request.resource.data.customerName is string && request.resource.data.customerName.size() <= 120 &&
+          request.resource.data.notes is string && request.resource.data.notes.size() <= 500 &&
+          exists(/databases/$(database)/documents/businesses/$(businessId)/services/$(request.resource.data.serviceId)) &&
+          get(/databases/$(database)/documents/businesses/$(businessId)/services/$(request.resource.data.serviceId)).data.active == true &&
+          request.resource.data.serviceName == get(/databases/$(database)/documents/businesses/$(businessId)/services/$(request.resource.data.serviceId)).data.name &&
+          request.resource.data.price == get(/databases/$(database)/documents/businesses/$(businessId)/services/$(request.resource.data.serviceId)).data.price &&
+          request.resource.data.durationMinutes == get(/databases/$(database)/documents/businesses/$(businessId)/services/$(request.resource.data.serviceId)).data.durationMinutes &&
+          getAfter(/databases/$(database)/documents/businesses/$(businessId)/slots/$(request.resource.data.date + '_' + request.resource.data.time)).data.appointmentId == appointmentId;
+        // Business admin: scheduled -> confirmed | cancelled, confirmed -> completed | cancelled.
+        // Customer: cancel, or reschedule (moves the slot lock and returns the booking to "scheduled").
+        allow update: if (
+          businessAdminActive(businessId) && resource.data.status in ['scheduled','confirmed'] &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','updatedAt','cancelledAt','confirmedAt']) &&
+          (
+            (resource.data.status == 'scheduled' && request.resource.data.status in ['confirmed','cancelled']) ||
+            (resource.data.status == 'confirmed' && request.resource.data.status in ['completed','cancelled'])
+          ) &&
+          (request.resource.data.status != 'cancelled' ||
+            !existsAfter(/databases/$(database)/documents/businesses/$(businessId)/slots/$(resource.data.date + '_' + resource.data.time)))
+        ) || (
+          signedIn() && resource.data.customerUid == request.auth.uid &&
+          resource.data.status in ['scheduled','confirmed'] && resource.data.startAt > request.time + duration.value(2, 'h') &&
+          request.resource.data.status == 'cancelled' &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','cancelledAt']) &&
+          !existsAfter(/databases/$(database)/documents/businesses/$(businessId)/slots/$(resource.data.date + '_' + resource.data.time))
+        ) || (
+          signedIn() && resource.data.customerUid == request.auth.uid &&
+          resource.data.status in ['scheduled','confirmed'] && resource.data.startAt > request.time + duration.value(2, 'h') &&
+          request.resource.data.status == 'scheduled' &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','date','time','startAt','updatedAt','rescheduledAt','previousDate','previousTime','reminderSentAt']) &&
+          request.resource.data.startAt is timestamp && request.resource.data.startAt > request.time &&
+          request.resource.data.date is string && request.resource.data.time is string &&
+          (request.resource.data.date != resource.data.date || request.resource.data.time != resource.data.time) &&
+          request.resource.data.previousDate == resource.data.date && request.resource.data.previousTime == resource.data.time &&
+          request.resource.data.get('reminderSentAt', null) == null &&
+          getAfter(/databases/$(database)/documents/businesses/$(businessId)/slots/$(request.resource.data.date + '_' + request.resource.data.time)).data.appointmentId == appointmentId &&
+          !existsAfter(/databases/$(database)/documents/businesses/$(businessId)/slots/$(resource.data.date + '_' + resource.data.time))
+        );
+        allow delete: if platformAdmin();
+      }
+    }
+
+    // Collection-group queries are restricted to the signed-in customer or platform admin.
+    match /{path=**}/appointments/{appointmentId} {
+      allow read: if signedIn() && (resource.data.customerUid == request.auth.uid || platformAdmin());
+    }
+  }
+}

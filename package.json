@@ -1,0 +1,12 @@
+{
+  "name": "appointly-multibusiness",
+  "private": true,
+  "scripts": {
+    "test:rules:unit": "node --test tests/firestore.rules.test.cjs",
+    "test:rules": "firebase emulators:exec --only firestore \"npm run test:rules:unit\""
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^4.0.1",
+    "firebase": "10.14.1"
+  }
+}
